@@ -169,3 +169,74 @@ def test_only_paid_metadata_can_supply_todays_price_limits(tmp_path, monkeypatch
     assert row["limit_up"] == (6.50 if current_limits else None)
     assert row["limit_down"] == (5.32 if current_limits else None)
     assert row["float_shares"] == 765140730.0
+
+
+def _write_n_existing(data_dir: Path, n: int) -> None:
+    """写 n 行全市场规模的既有维表 (残缺守卫只对真实规模表启用)。"""
+    symbols = [f"{i:06d}.SH" for i in range(n)]
+    out = data_dir / "instruments"
+    out.mkdir(parents=True, exist_ok=True)
+    pl.DataFrame({
+        "symbol": symbols,
+        "name": symbols, "code": [s.split(".")[0] for s in symbols],
+        "exchange": ["SH"] * n, "region": ["CN"] * n, "type": ["stock"] * n,
+        "listing_date": ["1999-11-10"] * n,
+        "total_shares": [2.9e10] * n, "float_shares": [2.9e10] * n,
+        "tick_size": [0.01] * n, "limit_up": [11.0] * n, "limit_down": [9.0] * n,
+    }).write_parquet(out / "instruments.parquet")
+
+
+def test_grossly_partial_result_does_not_overwrite_full_table(tmp_path, monkeypatch) -> None:
+    """单个交易所失败等残缺同步不得覆盖全量维表 (2026-11-27 SH 503 只剩
+    SZ+BJ 3426 只 ≈ 58%, 覆盖掉 5894 只维表, 标的池直接腰斩)。"""
+    _write_n_existing(tmp_path, 1000)
+    out = tmp_path / "instruments" / "instruments.parquet"
+
+    # 现有 1000 只, 新结果 100 只 (10% < 70%) —— 判定残缺, 拒绝写入
+    rows = [
+        {
+            "symbol": s, "name": s, "code": s.split(".")[0],
+            "exchange": "SH", "region": "CN", "type": "stock",
+            "listing_date": None, "total_shares": None, "float_shares": None,
+            "tick_size": None, "limit_up": None, "limit_down": None,
+        }
+        for s in (f"{i:06d}.SZ" for i in range(100))
+    ]
+    monkeypatch.setattr(isync, "_fetch_instruments_via_provider", lambda: rows)
+
+    assert isync.sync_instruments(tmp_path) == 0
+
+    df = pl.read_parquet(out)
+    assert df.height == 1000  # 原全量维表未被触碰
+    assert df["float_shares"][0] == pytest.approx(2.9e10)
+
+
+def test_normal_variation_still_writes(tmp_path, monkeypatch) -> None:
+    """正常规模内的增减 (>= 现有 70%) 照常写入, 不误伤日常同步。"""
+    _write_n_existing(tmp_path, 1000)
+
+    # 1000 → 800 只 (80% >= 70%, 模拟个别退市): 写入
+    rows = [
+        {
+            "symbol": s, "name": s, "code": s.split(".")[0],
+            "exchange": "SH", "region": "CN", "type": "stock",
+            "listing_date": None, "total_shares": None, "float_shares": None,
+            "tick_size": None, "limit_up": None, "limit_down": None,
+        }
+        for s in (f"{i:06d}.SH" for i in range(800))
+    ]
+    monkeypatch.setattr(isync, "_fetch_instruments_via_provider", lambda: rows)
+    assert isync.sync_instruments(tmp_path) == 800
+
+    # 800 → 1000 只增长: 正常写入
+    rows = [
+        {
+            "symbol": s, "name": s, "code": s.split(".")[0],
+            "exchange": "SH", "region": "CN", "type": "stock",
+            "listing_date": None, "total_shares": None, "float_shares": None,
+            "tick_size": None, "limit_up": None, "limit_down": None,
+        }
+        for s in (f"{i:06d}.SH" for i in range(1000))
+    ]
+    monkeypatch.setattr(isync, "_fetch_instruments_via_provider", lambda: rows)
+    assert isync.sync_instruments(tmp_path) == 1000

@@ -577,14 +577,18 @@ def run_with_capacity(job_id: str, fn: Callable[[], _Result]) -> _Result:
             return fn()
     except HeavyJobCancelledError as exc:
         raise JobCancelledError(job_id) from exc
-    except HeavyJobLimitTimeoutError:
+    except HeavyJobLimitTimeoutError as exc:
         # 排队超时: fn 尚未执行, 无数据写入; 直接标记失败并按「已终止」上报,
         # API 层的 except JobCancelledError 分支无需(也无法)再改写状态。
-        job_store.fail(
-            job_id,
-            f"排队等待重任务执行槽超时({int(wait_s)}s): 槽位可能被长回测或未正常退出的"
-            "残留任务占用, 请稍后重试; 若持续出现请重启后端")
-        raise JobCancelledError(job_id)
+        # 带上底层原因(如内存准入拦截), 避免笼统的"槽位可能被占用"误导排查。
+        detail = str(exc)
+        reason = (
+            detail
+            if detail
+            else "槽位可能被长回测或未正常退出的残留任务占用, 请稍后重试; 若持续出现请重启后端"
+        )
+        job_store.fail(job_id, f"排队等待重任务执行槽超时({int(wait_s)}s): {reason}")
+        raise JobCancelledError(job_id) from exc
 
 
 # ================================================================

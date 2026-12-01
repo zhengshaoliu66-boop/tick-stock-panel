@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import itertools
+import logging
 from datetime import date, datetime
 
 import httpx
@@ -413,3 +414,70 @@ def test_unknown_symbol_preserves_local_history_and_reports_zero_rows(monkeypatc
     stored = pl.concat([pl.read_parquet(p) for p in target.parent.glob("*.parquet")], how="diagonal_relaxed")
     assert set(stored["symbol"]) == {"000004.SZ", "000001.SZ"}
     assert_frame_equal(stored.filter(pl.col("symbol") == "000004.SZ").select(old.columns), old)
+
+
+class _RateLimitedBatchClient(_BatchClient):
+    """前 N 次调用抛 HTTP 429, 之后转正常; 用于验证限频退避。"""
+
+    def __init__(self, bars, *, single_429=0, batch_429=0, **kw):
+        super().__init__(bars, **kw)
+        self.single_429 = single_429
+        self.batch_429 = batch_429
+        self.single_attempts = 0
+        self.batch_attempts = 0
+
+    def historical_kline_batch(self, symbols, start_ms, end_ms):
+        self.batch_attempts += 1
+        if self.batch_429 > 0:
+            self.batch_429 -= 1
+            raise fc.FuyaoError("HTTP 429: /historical-batch", status=429)
+        return super().historical_kline_batch(symbols, start_ms, end_ms)
+
+    def historical_kline(self, symbol, start_ms, end_ms, adjust="none"):
+        self.single_attempts += 1
+        if self.single_429 > 0:
+            self.single_429 -= 1
+            raise fc.FuyaoError("HTTP 429: /historical", status=429)
+        return super().historical_kline(symbol, start_ms, end_ms, adjust)
+
+
+def test_rate_limit_429_single_symbol_recovers_with_backoff(monkeypatch, caplog):
+    client = _RateLimitedBatchClient({"000001.SZ": [_bar()]}, missing=["000001.SZ"], single_429=2)
+    provider = _provider(monkeypatch, client)
+    monkeypatch.setattr(fp, "_RATE_LIMIT_BASE_S", 0)
+    with caplog.at_level(logging.WARNING, logger="app.plugins.fuyao.provider"):
+        df = provider.get_daily(["000001.SZ"], datetime(2026, 11, 6), datetime(2026, 11, 6))
+    assert df.height == 1
+    assert client.single_attempts == 3  # 2 次 429 后退避重试, 第 3 次成功
+    assert "429" in caplog.text and "重试" in caplog.text
+
+
+def test_rate_limit_429_exhausted_fails_closed(monkeypatch):
+    client = _RateLimitedBatchClient(
+        {"000001.SZ": [_bar()]}, missing=["000001.SZ"],
+        single_429=fp._RATE_LIMIT_MAX_RETRIES + 1,
+    )
+    provider = _provider(monkeypatch, client)
+    monkeypatch.setattr(fp, "_RATE_LIMIT_BASE_S", 0)
+    with pytest.raises(ProviderRequestError, match="429"):
+        provider.get_daily(["000001.SZ"], datetime(2026, 11, 6), datetime(2026, 11, 6))
+    # 有界重试: 首次 + 4 次退避后放弃, 不无限重试
+    assert client.single_attempts == fp._RATE_LIMIT_MAX_RETRIES + 1
+
+
+def test_rate_limit_429_batch_endpoint_retries_before_single_fallback(monkeypatch):
+    client = _RateLimitedBatchClient({"000001.SZ": [_bar()]}, batch_429=2)
+    provider = _provider(monkeypatch, client)
+    monkeypatch.setattr(fp, "_RATE_LIMIT_BASE_S", 0)
+    df = provider.get_daily(["000001.SZ"], datetime(2026, 11, 6), datetime(2026, 11, 6))
+    assert df.height == 1
+    assert client.batch_attempts == 3  # 批量端点 2 次 429 后恢复
+    assert client.single_calls == []  # 恢复后不再回退单标的补查
+
+
+def test_non_rate_limit_errors_fail_fast_without_retry(monkeypatch):
+    client = _RateLimitedBatchClient({}, missing=["000001.SZ"], errors=["000001.SZ"])
+    provider = _provider(monkeypatch, client)
+    with pytest.raises(ProviderRequestError, match="补查失败"):
+        provider.get_daily(["000001.SZ"], datetime(2026, 11, 6), datetime(2026, 11, 6))
+    assert len(client.single_calls) == 1  # 非限频错误不重试

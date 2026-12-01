@@ -20,6 +20,9 @@ from app.tickflow.client import get_client
 logger = logging.getLogger(__name__)
 
 _EXCHANGES = ["SH", "SZ", "BJ"]
+# 残缺覆盖守卫的启用下限: A 股全市场约 5900 只, 远低于此的表视为小样本/开发表,
+# 不做规模判定 (避免玩具表误伤), 只对真实规模的维表拦截残缺写入。
+_PARTIAL_GUARD_MIN_ROWS = 500
 
 
 def _flatten_instruments(items: list[dict], *, current_limits: bool = True) -> list[dict]:
@@ -103,6 +106,23 @@ def sync_instruments(data_dir: Path) -> int:
 
     out = data_dir / "instruments" / "instruments.parquet"
     out.parent.mkdir(parents=True, exist_ok=True)
+    # 残缺结果拒绝整表覆盖: 单个交易所失败/源端截断会让标的池直接腰斩
+    # (2026-11-27 SH 接口 503, SZ+BJ 仅 3426 只 ≈ 全量 58%, 覆盖掉 5894 只维表)。
+    # 交易所日常退市/新增规模远小于 30%, 低于现有 70% 只能判定为拉取残缺。
+    # 仅对全市场规模维表启用 (行数下限): 小样本/开发表不做规模判定, 直接写。
+    try:
+        existing_rows = pl.read_parquet(out).height
+    except Exception:  # noqa: BLE001
+        existing_rows = 0
+    if (
+        existing_rows >= _PARTIAL_GUARD_MIN_ROWS
+        and df.height < existing_rows * 0.7
+    ):
+        logger.error(
+            "instruments 同步结果 %d 行不足现有 %d 行的 70%%, 判定为残缺数据, 拒绝写入",
+            df.height, existing_rows,
+        )
+        return 0
     atomic_write_parquet(df, out)
 
     logger.info("instruments synced: %d rows → %s", df.height, out)

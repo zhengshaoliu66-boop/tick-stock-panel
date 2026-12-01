@@ -63,6 +63,10 @@ SECRETS_FIELD = "fuyao_api_key"  # UI 配置的 Key 存 secrets.json, 优先级�
 _SH_MS = 28_800_000
 _HIST_MAX_SPAN_MS = 3650 * 86_400_000  # historical 单次窗口上限 10 年, 超出由本层分片
 _HIST_INTERVAL_S = 0.12  # 单标的请求节流(实测 200+ 连发未触发 4001 限频)
+# 服务端限频(HTTP 429)指数退避: 2s/4s/8s/16s 后有界放弃。免费额度傍晚易被打满,
+# 无退避时一次 429 直接炸掉整个盘后管道(2026-11-25/26 连续两天 15:35 失败)。
+_RATE_LIMIT_MAX_RETRIES = 4
+_RATE_LIMIT_BASE_S = 2.0
 _FINANCIAL_HISTORY_PERIODS = 8  # 财务首装全量历史: 最近 8 期季报(约 2 年)
 _VALUATION_BATCH = 100  # 估值/价格快照端点单次上限 100 只
 # 项目财务表名 → 扶摇报表端点名
@@ -688,6 +692,28 @@ class FuyaoProvider:
         cols = [c for c in DAILY_COLS if c in out.columns]
         return out.select(cols).sort(["symbol", "date"]) if not out.is_empty() else out.select(cols)
 
+    def _retry_on_rate_limit(self, fn, *, label: str):
+        """服务端限频(HTTP 429)时指数退避重试; 其余错误立即抛出(fail-closed)。
+
+        免费 API 额度被打满时, 无退避的一次 429 会直接终止整个盘后管道;
+        退避上限 _RATE_LIMIT_MAX_RETRIES 次后仍失败则照常上抛, 不无限重试。
+        """
+        for attempt in range(_RATE_LIMIT_MAX_RETRIES + 1):
+            try:
+                return fn()
+            except FuyaoError as err:
+                # 上游 FuyaoError 的 HTTP 状态字段名为 status (tivelo_data.legacy.fuyao_history)。
+                if err.status == 429 and attempt < _RATE_LIMIT_MAX_RETRIES:
+                    wait = _RATE_LIMIT_BASE_S * (2 ** attempt)
+                    logger.warning(
+                        "扶摇限频(429): %s, %.0fs 后重试 (%d/%d)",
+                        label, wait, attempt + 1, _RATE_LIMIT_MAX_RETRIES,
+                    )
+                    time.sleep(wait)
+                    continue
+                raise
+        raise AssertionError("unreachable")
+
     def _historical_batch_rows(self, symbols: list[str], start_d: date, end_d: date) -> list[dict]:
         """每组至多10只、每片至多10年;只为缺组回退,合法空组不重复拉取。"""
         client = self._get_client()
@@ -701,7 +727,10 @@ class FuyaoProvider:
                 if not batch:
                     continue
                 try:
-                    grouped = client.historical_kline_batch(batch, start, chunk_end)
+                    grouped = self._retry_on_rate_limit(
+                        lambda b=batch, s=start, ce=chunk_end: client.historical_kline_batch(b, s, ce),
+                        label=f"批量日K {len(batch)} 只",
+                    )
                 except FuyaoError as err:
                     logger.warning("扶摇批量日K不可用,回退单标的接口 (%d 只): %s", len(batch), err)
                     grouped = {}
@@ -711,7 +740,12 @@ class FuyaoProvider:
                         bars = grouped[symbol]
                     else:
                         try:
-                            bars = client.historical_kline(symbol, start, chunk_end, adjust="none")
+                            bars = self._retry_on_rate_limit(
+                                lambda sym=symbol, s=start, ce=chunk_end: client.historical_kline(
+                                    sym, s, ce, adjust="none"
+                                ),
+                                label=f"补查 {symbol}",
+                            )
                         except FuyaoError as err:
                             if isinstance(err, FuyaoUnknownSymbolError) and err.symbol == symbol:
                                 unknown_symbols.add(symbol)

@@ -182,3 +182,34 @@ def test_waiting_exclusive_job_cannot_be_overtaken() -> None:
         waiter.join(2)
     assert not waiter.is_alive()
     assert limiter.in_use == 0
+
+
+def test_memory_admission_block_logs_throttled_warning(monkeypatch, caplog) -> None:
+    """槽位空闲但内存低于准入阈值: 排队过程须有节流 WARNING, 超时报错指明内存原因。"""
+    from app.services import heavy_job_limiter as hjl
+
+    monkeypatch.setattr(hjl, "_HEAVY_MIN_AVAILABLE_BYTES", 10**12)
+    limiter = HeavyJobLimiter(capacity=2, cancel_poll_interval=0.01)
+    with (
+        caplog.at_level("WARNING", logger="app.services.heavy_job_limiter"),
+        pytest.raises(HeavyJobLimitTimeoutError, match="内存"),
+        limiter.slot("exclusive", timeout=0.05),
+    ):
+        pytest.fail("unreachable")
+    assert "内存准入拦截" in caplog.text
+
+
+def test_capacity_only_timeout_does_not_mention_memory(monkeypatch) -> None:
+    """槽位被占(内存充足)时保持原有报错, 不误导为内存原因。"""
+    from app.services import heavy_job_limiter as hjl
+
+    monkeypatch.setattr(hjl, "_HEAVY_MIN_AVAILABLE_BYTES", 0)  # 关闭内存准入
+    limiter = HeavyJobLimiter(capacity=2, cancel_poll_interval=0.01)
+    assert limiter.acquire("exclusive", timeout=0) is True
+    with (
+        pytest.raises(HeavyJobLimitTimeoutError) as exc_info,
+        limiter.slot("normal", timeout=0.01),
+    ):
+        pytest.fail("unreachable")
+    limiter.release("exclusive")
+    assert "内存" not in str(exc_info.value)

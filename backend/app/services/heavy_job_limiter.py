@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import os
 import threading
 import time
@@ -11,6 +12,8 @@ from contextlib import contextmanager
 from typing import ClassVar, Literal
 
 from app.services.shared_work import WorkBusyError
+
+logger = logging.getLogger(__name__)
 
 HeavyJobKind = Literal["normal", "mining", "exclusive"]
 
@@ -30,6 +33,8 @@ def _env_int(name: str, default: int) -> int:
 # (内存恢复不会触发 condition notify, 必须轮询)。
 _HEAVY_MIN_AVAILABLE_BYTES = _env_int("TICK_HEAVY_MIN_AVAILABLE_BYTES", 1024**3)
 _MEMORY_POLL_S = 5.0
+# 内存准入拦截的日志节流: 等待者每 _MEMORY_POLL_S 轮询一次, 无节流会把日志打爆。
+_MEM_BLOCK_LOG_INTERVAL_S = 60.0
 
 
 def _memory_admission_ok() -> bool:
@@ -38,6 +43,15 @@ def _memory_admission_ok() -> bool:
     from app.services.memory_budget import memory_budget
 
     return memory_budget().available_bytes >= _HEAVY_MIN_AVAILABLE_BYTES
+
+
+def _available_gib() -> float:
+    try:
+        from app.services.memory_budget import memory_budget
+
+        return memory_budget().available_bytes / 1024**3
+    except Exception:  # noqa: BLE001
+        return -1.0
 
 
 class HeavyJobLimitTimeoutError(TimeoutError):
@@ -67,6 +81,7 @@ class HeavyJobLimiter:
         self._waiters: deque[object] = deque()
         self._local = threading.local()
         self._max_waiters, self._queue_timeout_s = max_waiters, queue_timeout_s
+        self._mem_block_logged_at = 0.0
 
     def snapshot(self) -> dict:
         with self._condition:
@@ -115,6 +130,22 @@ class HeavyJobLimiter:
                         self._used += weight
                         self._acquired[kind] += 1
                         return True
+                    # 队首且槽位空闲却被拦: 唯一可能原因是内存准入。此前无任何日志,
+                    # 调度任务超时时只能看到误导性的"槽位被占用"(2026-11-23/24 两天
+                    # 盘后管道因此静默失败), 这里按节流打出可诊断的 WARNING。
+                    if (
+                        self._waiters[0] is ticket
+                        and self._used + weight <= self.capacity
+                        and time.monotonic() - self._mem_block_logged_at >= _MEM_BLOCK_LOG_INTERVAL_S
+                    ):
+                        self._mem_block_logged_at = time.monotonic()
+                        logger.warning(
+                            "重任务排队被内存准入拦截: 槽位空闲但系统可用内存仅 %.2f GiB"
+                            " (阈值 %.2f GiB), 已挂起 %d 个等待任务; 释放内存或重启后端后恢复",
+                            _available_gib(),
+                            _HEAVY_MIN_AVAILABLE_BYTES / 1024**3,
+                            len(self._waiters),
+                        )
 
                     remaining = None if deadline is None else deadline - time.monotonic()
                     if remaining is not None and remaining <= 0:
@@ -164,7 +195,14 @@ class HeavyJobLimiter:
         if not acquired:
             if cancel_event is not None and cancel_event.is_set():
                 raise HeavyJobCancelledError(f"{kind} job was cancelled while waiting")
-            raise HeavyJobLimitTimeoutError(f"timed out waiting for {kind} job capacity")
+            # 超时点再区分根因: 内存准入拦截与"槽位被占用"的处置完全不同
+            # (前者要释放内存, 重启后端无用), 报错必须指明, 不能只写"槽位可能被占用"。
+            if not _memory_admission_ok():
+                raise HeavyJobLimitTimeoutError(
+                    "系统可用内存不足, 重任务被内存准入拦截; "
+                    "请释放内存后重试"
+                )
+            raise HeavyJobLimitTimeoutError("重任务执行槽被长任务占满, 请稍后重试")
         try:
             self._local.weight = weight
             yield self

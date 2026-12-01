@@ -298,3 +298,48 @@ def test_run_with_capacity_runs_when_slot_free(monkeypatch, tmp_path):
     assert pipeline_jobs.run_with_capacity(jid, lambda: "ok") == "ok"
     # succeed() 由调用方(API task)负责; run_with_capacity 只负责 start
     assert store.get(jid)["status"] == "running"
+
+
+def test_run_with_capacity_timeout_message_mentions_memory_when_blocked(monkeypatch, tmp_path):
+    """内存准入拦截导致的排队超时: job 错误消息须写明内存原因, 而非误导性的
+    "槽位可能被占用" (2026-11-23/24 盘后管道静默失败两天才定位到真因)。"""
+    from app.services import heavy_job_limiter as hjl
+    from app.services.heavy_job_limiter import HeavyJobLimiter
+
+    monkeypatch.setattr(hjl, "_HEAVY_MIN_AVAILABLE_BYTES", 10**12)  # 强制内存准入拦截
+    monkeypatch.setattr(preferences, "load", lambda: {})
+    store = JobStore(store_dir=tmp_path / "jobs")
+    monkeypatch.setattr(pipeline_jobs, "job_store", store)
+    monkeypatch.setattr(hjl, "shared_heavy_job_limiter", HeavyJobLimiter(capacity=2))
+
+    jid, _ = store.create(timeout_s=1)
+    with pytest.raises(JobCancelledError):
+        pipeline_jobs.run_with_capacity(jid, lambda: None)
+
+    j = store.get(jid)
+    assert j["status"] == "failed"
+    assert "排队等待重任务执行槽超时" in j["error"]
+    assert "内存" in j["error"]
+
+
+def test_run_with_capacity_timeout_message_keeps_slot_hint_when_memory_ok(monkeypatch, tmp_path):
+    """内存充足但槽位被占时保持原有"槽位可能被占用"提示, 不误导为内存问题。"""
+    from app.services import heavy_job_limiter as hjl
+    from app.services.heavy_job_limiter import HeavyJobLimiter
+
+    monkeypatch.setattr(hjl, "_HEAVY_MIN_AVAILABLE_BYTES", 0)  # 关闭内存准入
+    monkeypatch.setattr(preferences, "load", lambda: {})
+    store = JobStore(store_dir=tmp_path / "jobs")
+    monkeypatch.setattr(pipeline_jobs, "job_store", store)
+    hog = HeavyJobLimiter(capacity=2)
+    monkeypatch.setattr(hjl, "shared_heavy_job_limiter", hog)
+    assert hog.acquire("exclusive") is True
+
+    jid, _ = store.create(timeout_s=1)
+    with pytest.raises(JobCancelledError):
+        pipeline_jobs.run_with_capacity(jid, lambda: None)
+
+    j = store.get(jid)
+    assert "排队等待重任务执行槽超时" in j["error"]
+    assert "占满" in j["error"]
+    hog.release("exclusive")
