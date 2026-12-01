@@ -1357,6 +1357,16 @@ class StrategyBacktestService:
             save_evidence(data_dir, result.evidence)
         except (OSError, ValueError):
             result.evidence["persistence"] = {"status": "error", "error": "版本记录未能保存，请导出本次报告"}
+        if result.factor_attribution:
+            # 体检摘要: 只留最近一次正式回测的归因; 失败不影响回测结果。
+            try:
+                from app.services.health_store import update_section
+
+                update_section(
+                    data_dir, config.strategy_id, "factor_attribution", result.factor_attribution
+                )
+            except (OSError, ValueError):
+                logger.warning("health summary: factor attribution persist failed", exc_info=True)
         result.elapsed_ms = round((time.perf_counter() - started) * 1000, 1)
         return result
 

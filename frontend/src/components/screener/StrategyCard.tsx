@@ -1,6 +1,8 @@
 import { Settings2, TrendingDown, RadioTower } from 'lucide-react'
 import { motion } from 'framer-motion'
 import { storage } from '@/lib/storage'
+import type { HealthOverall } from '@/lib/api'
+import { StrategyHealthBadge } from './StrategyHealthBadge'
 
 // ===== 卡片尺寸 =====
 
@@ -97,12 +99,17 @@ interface StrategyCardProps {
   computing?: boolean
   /** 等待运行 (自动计算关闭/失败时的分钟策略): 数字未出时显示「待计算」点击引导 */
   awaitRun?: boolean
+  /** 体检总评 (health/overview); 不传则不显示徽标 */
+  health?: HealthOverall
+  /** 点击体检徽标打开体检报告 */
+  onHealthClick?: () => void
 }
 
 export function StrategyCard({
   name, description, source, active, count, expiredCount,
   loading, cardSize,
   onRun, disabled, onSettings, monitored, onToggleMonitor, timeframeBadge, computing, awaitRun,
+  health, onHealthClick,
 }: StrategyCardProps) {
   const cs = CARD_STYLES[cardSize]
   const activeCls = active
@@ -216,6 +223,7 @@ export function StrategyCard({
         </>
       )}
       <div className={cardSize === 'mini' ? 'flex shrink-0 items-center gap-0.5' : 'absolute right-1.5 top-1.5 flex items-center gap-0.5'}>
+        {onHealthClick && <StrategyHealthBadge overall={health ?? 'unknown'} onClick={onHealthClick} />}
         {onToggleMonitor && <button onClick={event => { event.stopPropagation(); onToggleMonitor() }}
           className="relative rounded p-0.5 transition-colors hover:bg-elevated" title={monitored ? '取消策略监控' : '开启策略监控'}>
           <RadioTower className={`h-3 w-3 transition-colors ${monitored ? 'text-accent' : 'text-muted hover:text-accent'}`} />

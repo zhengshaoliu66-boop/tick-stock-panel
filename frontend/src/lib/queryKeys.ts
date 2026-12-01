@@ -128,6 +128,8 @@ export const QK = {
     ? ['strategy-link-options', assetType] as const
     : ['strategy-link-options'] as const,
   strategyDetail:       (id: string) => ['strategy-detail', id] as const,
+  strategyHealth:       (id: string) => ['strategy-health', id] as const,
+  strategyHealthOverview: ['strategy-health-overview'] as const,
 
   // Data / Pipeline
   dataStatus:           ['data-status'] as const,

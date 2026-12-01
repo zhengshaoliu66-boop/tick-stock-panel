@@ -16,3 +16,12 @@
 - 对接已部署的 TSP、选择 MCP 或调用 Open API，先读 [AI 接入指南](docs/ai-integration.md)。
 - 编写可导入的配置、指标、资源或插件，先查 [文档导航](docs/README.md) 和 [统一导入](docs/extension-packages.md)，再读对应契约。
 - 运行策略回测或引擎研究，先核对 [回测证据](docs/backtest-evidence.md) 与 [引擎研究](docs/engine-platform/workbench-research-jobs.md)。配置、包版本和验收结果按目标部署实际返回值记录。
+
+## 每轮自检
+
+每次回复结束前执行一遍自检，并在回复中如实报告结果（未执行的项说明原因）：
+
+1. `git status` / `git diff`：改动只属于本次任务，未混入他人或未授权的改动，未覆盖工作区已有修改。
+2. 验证命令按改动范围实际运行且通过（后端 `pytest` / `ruff`，前端 `pnpm build`，取最小充分集）；无法运行的说明原因与剩余风险。
+3. 最终 diff 不含调试残留、敏感信息、本地绝对路径和无关文件。
+4. 任务清单（如有）与实际进度一致；结论以验证结果为准，不以"代码已写完"为准。
