@@ -2,7 +2,7 @@ import { useState, useEffect, useCallback, useRef, useMemo } from 'react'
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
 import { motion } from 'framer-motion'
 import { ScanSearch, Clock, TrendingUp, Star, Filter, Layers, Network, Sparkles, RefreshCw, Settings2, Store, RotateCcw, X, SlidersHorizontal } from 'lucide-react'
-import { api, genRuleId, type ScreenerStrategy, type ScreenerResult } from '@/lib/api'
+import { api, genRuleId, type HealthOverall, type ScreenerStrategy, type ScreenerResult } from '@/lib/api'
 import { useMinuteBatchQuery } from '@/lib/useMinuteBatchQuery'
 import { fetchDailyBatchChunked } from '@/lib/klineBatchChunked'
 import { DEFAULT_STRATEGY_NOTIFY_EVENTS } from '@/lib/strategyMonitorEvents'
@@ -24,6 +24,7 @@ import { ScreenerTable } from '@/components/screener/ScreenerTable'
 import type { MiniIntradayYMode } from '@/components/stock-table/MiniIntraday'
 import { ScreenerFilter as ScreenerFilterType, defaultFilter, filterActive, countActiveFilters, applyFilter, FilterPanel } from '@/components/screener/ScreenerFilter'
 import { StrategySettingsDialog } from '@/components/screener/StrategySettingsDialog'
+import { StrategyHealthModal } from '@/components/screener/StrategyHealthModal'
 import { DefaultStrategyParamsDialog } from '@/components/screener/DefaultStrategyParamsDialog'
 import { ResourceTransferButton } from '@/components/ResourceTransferDialog'
 import { StrategyPoolDialog } from '@/components/screener/StrategyPoolDialog'
@@ -66,6 +67,7 @@ export function Screener() {
     setPreviewNavList([])
   }, [])
   const [settingsStrategyId, setSettingsStrategyId] = useState<string | null>(null)
+  const [healthStrategy, setHealthStrategy] = useState<{ id: string; name: string } | null>(null)
   const [showPoolDialog, setShowPoolDialog] = useState(false)
   const [showBuilder, setShowBuilder] = useState(false)
   const [builderMode, setBuilderMode] = useState<'create' | 'modify'>('create')
@@ -859,6 +861,19 @@ export function Screener() {
 
   // 策略监控: 查询规则, 建立 assetType:strategyId → ruleId 映射 (只看 type=strategy 且 enabled)
   const monitorRules = useQuery({ queryKey: QK.monitorRules, queryFn: api.monitorRulesList })
+
+  // 策略体检总评: 批量一次请求 (不逐卡片 N+1), 慢变数据与策略池同节奏
+  const healthOverview = useQuery({
+    queryKey: QK.strategyHealthOverview,
+    queryFn: api.strategyHealthOverview,
+    staleTime: 60_000,
+  })
+  const healthMap = useMemo(() => {
+    const m = new Map<string, HealthOverall>()
+    for (const item of healthOverview.data?.items ?? []) m.set(item.strategy_id, item.overall)
+    return m
+  }, [healthOverview.data])
+
   const strategyMonitorMap = useMemo(() => {
     const m = new Map<string, string>()
     for (const r of monitorRules.data?.rules ?? []) {
@@ -942,6 +957,8 @@ export function Screener() {
         monitored={strategyMonitorMap.has(`${assetType}:${s.id}`)}
         onToggleMonitor={() => toggleStrategyMonitor(s.id, s.name)}
         timeframeBadge={isMinute ? '分钟' : undefined}
+        health={healthMap.get(s.id)}
+        onHealthClick={() => setHealthStrategy({ id: s.id, name: s.name })}
       />
     )
   })
@@ -1401,6 +1418,14 @@ export function Screener() {
         show={showDefaultParams}
         onClose={() => setShowDefaultParams(false)}
       />
+
+      {healthStrategy && (
+        <StrategyHealthModal
+          strategyId={healthStrategy.id}
+          strategyName={healthStrategy.name}
+          onClose={() => setHealthStrategy(null)}
+        />
+      )}
 
       <StrategySettingsDialog
         strategyId={settingsStrategyId}

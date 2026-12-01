@@ -328,6 +328,63 @@ def load_evidence(data_dir: Path, run_id: str) -> dict:
     return value
 
 
+def _stamped_run_paths(data_dir: Path, max_scan: int) -> list[Path]:
+    """回测记录按 mtime 倒序 (最新在前), 截断扫描上限。"""
+    root = Path(data_dir) / "backtest_runs"
+    stamped: list[tuple[float, Path]] = []
+    try:
+        paths = list(root.glob("*.json"))
+    except OSError:
+        return []
+    for path in paths:
+        if not _RUN_ID.fullmatch(path.stem):
+            continue
+        try:
+            stamped.append((path.stat().st_mtime, path))
+        except OSError:
+            continue
+    stamped.sort(key=lambda item: item[0], reverse=True)
+    return [path for _, path in stamped[:max_scan]]
+
+
+def find_latest_run_id(data_dir: Path, strategy_id: str, max_scan: int = 200) -> str | None:
+    """按策略找最近一次回测编号 — 只读扫描, 损坏或他策略记录跳过。
+
+    运行目录只增不减, 按 mtime 倒序并截断扫描上限, 避免调用方随历史
+    回测次数线性变慢。
+    """
+    for path in _stamped_run_paths(data_dir, max_scan):
+        try:
+            value = load_evidence(data_dir, path.stem)
+        except (OSError, ValueError):
+            continue
+        strategy = value.get("strategy")
+        if isinstance(strategy, dict) and strategy.get("id") == strategy_id:
+            return path.stem
+    return None
+
+
+def find_latest_runs_by_strategy(data_dir: Path, max_scan: int = 200) -> dict[str, str]:
+    """一次扫描建立 策略 → 最近回测编号 映射 (体检总览用, 避免逐策略重复扫目录)。
+
+    与 find_latest_run_id 同口径 (mtime 倒序 / 扫描上限 / 损坏跳过), 倒序
+    首个命中即该策略最新一条; 最新记录落在扫描窗口之外的策略不在映射中。
+    """
+    latest: dict[str, str] = {}
+    for path in _stamped_run_paths(data_dir, max_scan):
+        try:
+            value = load_evidence(data_dir, path.stem)
+        except (OSError, ValueError):
+            continue
+        strategy = value.get("strategy")
+        if not isinstance(strategy, dict):
+            continue
+        sid = strategy.get("id")
+        if isinstance(sid, str) and sid not in latest:
+            latest[sid] = path.stem
+    return latest
+
+
 def audit_trade_timing(trades: list[dict], config: dict, backend: str) -> dict:
     """检查已记录的信号日与成交日，不把期末估值记录当成次日信号成交。"""
     differences, compared, examples = 0, 0, []
@@ -527,7 +584,8 @@ class EvidenceRecorder:
             "outputs": self.outputs,
             "result_summary": {
                 key: _scalar(result.stats.get(key)) for key in (
-                    "total_return", "annual_return", "max_drawdown", "sharpe", "win_rate", "n_trades",
+                    "total_return", "annual_return", "max_drawdown", "sharpe", "win_rate",
+                    "n_trades", "profit_factor",
                 )
             },
             "limitations": [

@@ -589,6 +589,21 @@ def _start_job_thread(job: _BacktestJob, target) -> None:
         _finish_job(job, error="无法启动计算任务，请稍后重试")
 
 
+def _persist_health_summary(data_dir, strategy_id: str, section: str, extractor, result) -> None:
+    """体检摘要落盘 (docs/strategy-health-report-plan.md §4.1)。
+
+    只在结果未被数据修正作废后调用; 提取/写盘失败只记日志, 不影响任务结果。
+    """
+    try:
+        from app.services.health_store import update_section
+
+        summary = extractor(result)
+        if summary:
+            update_section(data_dir, strategy_id, section, summary)
+    except (OSError, ValueError):
+        logger.warning("health summary persist failed: %s", section, exc_info=True)
+
+
 def _finish_job(job: _BacktestJob, *, result=None, error: str | None = None) -> None:
     """Publish the terminal state and proactively drop the reconnect entry after TTL."""
     finished_at = time.time()
@@ -1192,6 +1207,13 @@ async def optimize_robust_stream(
                                 job.cancel_event,
                             )
                         _finish_job(job, result=result)
+                        if job.result is not None:
+                            from app.strategy.health_report import robustness_summary_from_result
+
+                            _persist_health_summary(
+                                settings.data_dir, strategy_id, "robustness",
+                                robustness_summary_from_result, job.result,
+                            )
                     except HeavyJobCancelledError:
                         _finish_job(job, error="优化已取消")
                     except Exception as e:
@@ -1402,6 +1424,13 @@ async def walkforward_stream(
                                 job.cancel_event,
                             )
                         _finish_job(job, result=result)
+                        if job.result is not None:
+                            from app.strategy.health_report import walkforward_summary_from_result
+
+                            _persist_health_summary(
+                                settings.data_dir, strategy_id, "walkforward",
+                                walkforward_summary_from_result, job.result,
+                            )
                     except HeavyJobCancelledError:
                         _finish_job(job, error="walk-forward 已取消")
                     except Exception as e:

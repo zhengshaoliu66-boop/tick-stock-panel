@@ -939,6 +939,53 @@ export interface StrategyDetail {
   composite_children?: CompositeChildInfo[] | null
 }
 
+// ===== 策略体检 (聚合 evidence/守护等既有结论, 口径见 docs/strategy-health-report-plan.md) =====
+
+export type HealthStatus = 'pass' | 'warn' | 'fail' | 'unknown'
+export type HealthOverall = 'healthy' | 'watch' | 'risky' | 'unknown'
+
+export interface StrategyHealthDimension {
+  status: HealthStatus
+  summary: Record<string, unknown> | null
+  run_id?: string
+  checked_at?: string
+}
+
+export interface StrategyHealthBaseline {
+  total_return: number | null
+  annual_return: number | null
+  max_drawdown: number | null
+  sharpe: number | null
+  win_rate: number | null
+  n_trades: number | null
+  profit_factor: number | null
+}
+
+export interface StrategyHealthAttributionFactor {
+  factor: string
+  win_mean: number | null
+  lose_mean: number | null
+  win_n: number
+  lose_n: number
+}
+
+export interface StrategyHealthAttribution {
+  factors: StrategyHealthAttributionFactor[]
+  n_win: number
+  n_lose: number
+  recorded_at?: string
+}
+
+export interface StrategyHealthReport {
+  strategy_id: string
+  generated_at: string
+  overall: HealthOverall
+  dimensions: Record<string, StrategyHealthDimension>
+  baseline: StrategyHealthBaseline | null
+  factor_attribution: StrategyHealthAttribution | null
+  disclaimer: string
+}
+
 export type ScoringDirection = 'high' | 'low'
 
 // ===== Strategy Pool v2 (池成员 + 策略库分组/归档) =====
@@ -4741,6 +4788,14 @@ export const api = {
 
   strategyGet: (id: string) =>
     request<StrategyDetail>(`/api/strategies/${id}`),
+
+  strategyHealth: (strategyId: string) =>
+    request<StrategyHealthReport>(`/api/strategies/${encodeURIComponent(strategyId)}/health`),
+
+  strategyHealthOverview: () =>
+    request<{ items: { strategy_id: string; overall: HealthOverall }[] }>(
+      '/api/strategies/health/overview',
+    ),
 
   /** 发布 research_only 的 AI 草稿策略(翻转为公开) */
   strategyPublish: (strategyId: string) =>

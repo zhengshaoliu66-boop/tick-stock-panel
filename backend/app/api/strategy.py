@@ -973,6 +973,105 @@ def get_strategy_source(strategy_id: str, request: Request):
     return {"code": path.read_text(encoding="utf-8"), "source": s.source}
 
 
+@router.get("/health/overview")
+def get_strategies_health_overview(request: Request):
+    """全策略体检总评 — 策略页徽标批量用, 单次扫描不逐策略 N+1。
+
+    evidence 映射只覆盖最近若干条运行记录 (与单策略端点同口径); 最新
+    记录落在扫描窗口之外的策略按未核查显示。
+    """
+    from app.backtest.evidence import find_latest_runs_by_strategy, load_evidence
+    from app.services.guardian_store import GuardianStore, GuardianStoreError
+    from app.services.health_store import load_summary
+    from app.strategy.health_report import build_health_report
+
+    engine = _get_engine(request)
+    data_dir = _data_dir(request)
+    latest_runs = find_latest_runs_by_strategy(data_dir)
+    try:
+        profiles = {
+            profile.get("strategy_id"): profile
+            for profile in GuardianStore(data_dir).list_profiles()
+        }
+    except GuardianStoreError:
+        profiles = {}
+    fills, orders, rules = _load_paper_inputs(data_dir)
+    items = []
+    for meta in engine.list_strategies():
+        sid = meta["id"]
+        evidence = None
+        run_id = latest_runs.get(sid)
+        if run_id is not None:
+            try:
+                evidence = load_evidence(data_dir, run_id)
+            except (OSError, ValueError):
+                evidence = None
+        report = build_health_report(
+            strategy_id=sid,
+            evidence=evidence,
+            guardian_profile=profiles.get(sid),
+            health_summary=load_summary(data_dir, sid),
+            paper_fills=fills,
+            paper_orders=orders,
+            paper_rules=rules,
+        )
+        items.append({"strategy_id": sid, "overall": report["overall"]})
+    return {"items": items}
+
+
+def _load_paper_inputs(data_dir):
+    """模拟盘默认账户台账 (成交/订单/自动规则); 读取失败按空降级, 不拖垮体检。"""
+    from app.strategy import paper as paper_domain
+    from app.strategy import paper_auto
+
+    try:
+        return (
+            paper_domain.load_fills(data_dir),
+            paper_domain.load_orders(data_dir),
+            paper_auto.load_auto_rules(data_dir),
+        )
+    except (OSError, ValueError):
+        return (), (), ()
+
+
+@router.get("/{strategy_id}/health")
+def get_strategy_health(strategy_id: str, request: Request):
+    """策略体检报告 — 聚合 evidence/守护等既有结论, 只读聚合不写。
+
+    来源产物缺失或损坏时对应维度降级 unknown, 不拖垮整份报告。
+    """
+    from app.backtest.evidence import find_latest_run_id, load_evidence
+    from app.services.guardian_store import GuardianStore, GuardianStoreError
+    from app.services.health_store import load_summary
+    from app.strategy.health_report import build_health_report
+
+    engine = _get_engine(request)
+    _get_public_strategy(engine, strategy_id)
+    data_dir = _data_dir(request)
+
+    evidence = None
+    run_id = find_latest_run_id(data_dir, strategy_id)
+    if run_id is not None:
+        try:
+            evidence = load_evidence(data_dir, run_id)
+        except (OSError, ValueError):
+            evidence = None
+    try:
+        profile = GuardianStore(data_dir).get(strategy_id)
+    except GuardianStoreError:
+        profile = None
+    fills, orders, rules = _load_paper_inputs(data_dir)
+    return build_health_report(
+        strategy_id=strategy_id,
+        evidence=evidence,
+        guardian_profile=profile,
+        health_summary=load_summary(data_dir, strategy_id),
+        paper_fills=fills,
+        paper_orders=orders,
+        paper_rules=rules,
+    )
+
+
 # ── 策略包 (bundle): 依赖感知的导出/检查/导入 ────────────────────────
 
 _BUNDLE_FILE = File(...)  # 模块级单例, 与 config_backup._UPLOAD_FILE 同模式
